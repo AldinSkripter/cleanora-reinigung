@@ -96,7 +96,18 @@ yarn build          # erzeugt frontend/build/ (statische Dateien)
 
 ## 7. Production Start / Deployment (Plesk VPS)
 
-### Schritt-für-Schritt auf Plesk
+### Bestehende Website aktualisieren (Plesk + SSH)
+
+Nach dem Update auf GitHub in Plesk bei **cleanora-reinigung.de → Git** auf **Pull/Deploy** klicken. Anschließend auf dem Server per SSH genau diese beiden Befehle ausführen:
+
+```bash
+cd /var/www/vhosts/cleanora-reinigung.de/httpdocs
+./deploy.sh
+```
+
+Der Live-Projektordner für Cleanora ist **`/var/www/vhosts/cleanora-reinigung.de/httpdocs`**. Das Skript baut das Frontend, aktualisiert die Backend-Abhängigkeiten und startet `cleanora-api` neu.
+
+### Erstinstallation auf Plesk
 
 1. **Code auf den Server bringen**
    - Variante 1: Plesk → Website & Domains → *Git* → Repository `https://github.com/AldinSkripter/cleanora-reinigung` hinzufügen und ins Verzeichnis (z. B. `/cleanora`) klonen lassen.
