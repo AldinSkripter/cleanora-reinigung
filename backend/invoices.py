@@ -5,14 +5,18 @@ import logging
 import re
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
+from tempfile import SpooledTemporaryFile
 from typing import Annotated, Literal
 from uuid import UUID
+from zipfile import ZipFile
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, HttpUrl, StringConstraints, ValidationError, model_validator
 from pymongo import ASCENDING, DESCENDING, ReturnDocument
 from pymongo.errors import DuplicateKeyError
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from invoice_email import build_invoice_email
@@ -105,6 +109,11 @@ class ArchiveInput(InvoiceModel):
     archived: bool = Field(strict=True)
 
 
+class DeleteInput(InvoiceModel):
+    number: Annotated[str, StringConstraints(pattern=r"^RE-CL-\d{4}-\d{8}$")]
+    retention_confirmed: Literal[True]
+
+
 class DeliveryInput(InvoiceModel):
     to: EmailStr | None = None
 
@@ -194,7 +203,7 @@ def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_sm
         return BillingSettings.model_validate(doc)
 
     async def invoice_by_id(invoice_id):
-        invoice = await db.invoices.find_one({"_id": str(invoice_id)})
+        invoice = await db.invoices.find_one({"_id": str(invoice_id), "removed": {"$ne": True}})
         if not invoice:
             raise HTTPException(404, "Rechnung nicht gefunden.")
         return invoice
@@ -249,6 +258,7 @@ def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_sm
             raise HTTPException(422, "Ungültige Rechnungsnummer für das ausgewählte Jahr.")
         query = {
             "archived_at": {"$ne": None} if archived else None,
+            "removed": {"$ne": True},
             "number": {"$gte": prefix, "$lt": before or f"RE-CL-{selected_year + 1:04d}-"},
         }
         docs = await db.invoices.find(query).sort("number", DESCENDING).limit(26).to_list(length=26)
@@ -275,6 +285,8 @@ def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_sm
         invoice_id = str(form.request_id)
 
         def replay(existing):
+            if existing.get("removed"):
+                raise HTTPException(410, "Diese Rechnung wurde dauerhaft gelöscht. Bitte eine neue Rechnung beginnen.")
             if existing["fingerprint"] != fingerprint:
                 raise HTTPException(409, "Diese Rechnungsanfrage wurde bereits mit anderen Angaben gespeichert. Bitte die Rechnungsliste prüfen.")
             return summary(existing, details=True)
@@ -320,13 +332,56 @@ def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_sm
                     return replay(existing)
         raise HTTPException(503, "Die Rechnungsnummer konnte derzeit nicht vergeben werden. Bitte erneut versuchen.")
 
+    @router.get("/archive.zip")
+    async def download_archive():
+        archive = SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b")
+        cursor = db.invoices.find({"archived_at": {"$ne": None}, "removed": {"$ne": True}}).sort("number", DESCENDING)
+        try:
+            with ZipFile(archive, "w") as bundle:
+                async for invoice in cursor:
+                    pdf = await run_in_threadpool(build_invoice_pdf, invoice)
+                    await run_in_threadpool(bundle.writestr, f'{invoice["number"]}.pdf', pdf)
+                if not bundle.namelist():
+                    raise HTTPException(404, "Das Rechnungsarchiv ist leer.")
+            archive.seek(0)
+        except BaseException:
+            archive.close()
+            raise
+
+        def chunks():
+            while chunk := archive.read(128 * 1024):
+                yield chunk
+
+        return StreamingResponse(chunks(), media_type="application/zip", headers={
+            "Content-Disposition": 'attachment; filename="Cleanora-Rechnungsarchiv.zip"',
+            "Cache-Control": "private, no-store",
+        }, background=BackgroundTask(archive.close))
+
     @router.get("/{invoice_id}")
     async def detail(invoice_id: UUID):
         return summary(await invoice_by_id(invoice_id), details=True)
 
+    @router.delete("/{invoice_id}", status_code=204)
+    async def delete_invoice(invoice_id: UUID, data: DeleteInput):
+        invoice_id = str(invoice_id)
+        invoice = await db.invoices.find_one({"_id": invoice_id}, {"number": 1})
+        if not invoice:
+            raise HTTPException(404, "Rechnung nicht gefunden.")
+        if data.number != invoice["number"]:
+            raise HTTPException(409, "Die bestätigte Rechnungsnummer stimmt nicht überein.")
+
+        # Keep the number reserved in the same unique index. Replacing the document
+        # atomically removes every invoice field without a window for number reuse.
+        await db.invoices.replace_one(
+            {"_id": invoice_id, "removed": {"$ne": True}},
+            {"_id": invoice_id, "number": invoice["number"], "removed": True},
+        )
+        return Response(status_code=204)
+
     @router.put("/{invoice_id}/archive")
     async def set_archive(invoice_id: UUID, data: ArchiveInput, admin=Depends(get_admin)):
-        query = {"_id": str(invoice_id), "archived_at": None if data.archived else {"$ne": None}}
+        query = {"_id": str(invoice_id), "removed": {"$ne": True},
+                 "archived_at": None if data.archived else {"$ne": None}}
         if data.archived:
             change = {"$set": {"archived_at": datetime.now(timezone.utc).isoformat(),
                                "archived_by": admin["email"]}}
@@ -348,7 +403,7 @@ def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_sm
         payment = {"method": form.method, "paid_on": form.paid_on.isoformat(), "recorded_by": admin["email"],
                    "recorded_at": datetime.now(timezone.utc).isoformat()}
         updated = await db.invoices.find_one_and_update(
-            {"_id": str(invoice_id), "payment": None}, {"$set": {"payment": payment}},
+            {"_id": str(invoice_id), "removed": {"$ne": True}, "payment": None}, {"$set": {"payment": payment}},
             return_document=ReturnDocument.AFTER,
         )
         if updated:
@@ -380,7 +435,7 @@ def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_sm
             logger.warning("SMTP-Rechnungsversand fehlgeschlagen: %s (%s)", number, type(exc).__name__)
             raise HTTPException(502, "Die Rechnung konnte per E-Mail nicht gesendet werden.") from None
         delivery = {"sent_to": recipient, "sent_at": datetime.now(timezone.utc).isoformat()}
-        await db.invoices.update_one({"_id": str(invoice_id)}, {"$set": delivery})
+        await db.invoices.update_one({"_id": str(invoice_id), "removed": {"$ne": True}}, {"$set": delivery})
         return delivery
 
     return router

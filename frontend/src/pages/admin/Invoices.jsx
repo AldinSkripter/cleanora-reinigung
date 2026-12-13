@@ -38,7 +38,7 @@ function errorMessage(error) {
   return "Der Vorgang ist fehlgeschlagen. Bitte erneut versuchen.";
 }
 
-function downloadPdf(data, filename) {
+function saveDownload(data, filename) {
   const url = URL.createObjectURL(data);
   const link = document.createElement("a");
   link.href = url;
@@ -173,7 +173,7 @@ function InvoiceForm({ settings, onIssued, onSettings }) {
       };
       if (testPdf) {
         const { data } = await api.post(`${endpoint}/preview`, payload, { responseType: "blob" });
-        downloadPdf(data, "Cleanora-Testrechnung.pdf");
+        saveDownload(data, "Cleanora-Testrechnung.pdf");
         return;
       }
       const { data } = await api.post(endpoint, payload);
@@ -291,13 +291,15 @@ function PaymentStatus({ invoice, today }) {
   return <span className="text-white/75">Offen</span>;
 }
 
-function InvoiceDetail({ invoice, today, onUpdated }) {
+function InvoiceDetail({ invoice, today, onUpdated, onDeleted }) {
   const [busy, setBusy] = useState("");
   const [email, setEmail] = useState(invoice.customer_email || "");
   const [method, setMethod] = useState(invoice.payment_method);
   const [date, setDate] = useState(today);
   const [recording, setRecording] = useState(false);
   const [confirmArchive, setConfirmArchive] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [retentionConfirmed, setRetentionConfirmed] = useState(false);
   const [details, setDetails] = useState(invoice.items ? invoice : null);
   const [detailsError, setDetailsError] = useState("");
   const path = `${endpoint}/${invoice.id}`;
@@ -354,22 +356,57 @@ function InvoiceDetail({ invoice, today, onUpdated }) {
         <div className="flex flex-wrap gap-3">
           <button type="button" className={primary} disabled={Boolean(busy)} onClick={() => action("pdf", async () => {
             const { data } = await api.get(`${path}/pdf`, { responseType: "blob" });
-            downloadPdf(data, `${invoice.number}.pdf`);
+            saveDownload(data, `${invoice.number}.pdf`);
           })}><Download size={16} /> {busy === "pdf" ? "PDF wird geladen…" : "PDF herunterladen"}</button>
           {!invoice.payment && <button type="button" className={secondary} disabled={Boolean(busy)} onClick={() => setRecording(!recording)}>
             <Check size={16} /> Zahlung erfassen
           </button>}
           {invoice.archived_at ? (
-            <button type="button" className={secondary} disabled={Boolean(busy)} onClick={() => saveArchive(false)}>
+            <button type="button" className={secondary} disabled={Boolean(busy) || confirmDelete} onClick={() => saveArchive(false)}>
               <ArchiveRestore size={16} /> Wiederherstellen
             </button>
           ) : (
-            <button type="button" className={secondary} disabled={Boolean(busy) || confirmArchive}
+            <button type="button" className={secondary} disabled={Boolean(busy) || confirmArchive || confirmDelete}
               aria-expanded={confirmArchive} onClick={() => setConfirmArchive(true)}>
               <Archive size={16} /> Rechnung archivieren
             </button>
           )}
+          <button type="button" className={`${secondary} text-red-200`} disabled={Boolean(busy) || confirmDelete || confirmArchive}
+            aria-expanded={confirmDelete} onClick={() => setConfirmDelete(true)}>
+            <Trash2 size={16} /> Dauerhaft löschen
+          </button>
         </div>
+        {confirmDelete && (
+          <form className="space-y-3 rounded-md border border-red-400/40 p-4" onSubmit={(event) => {
+            event.preventDefault();
+            if (!retentionConfirmed || busy) return;
+            action("delete", async () => {
+              await api.delete(path, { data: { number: invoice.number, retention_confirmed: true } });
+              toast.success("Rechnung dauerhaft gelöscht.");
+              onDeleted(invoice.id);
+            });
+          }}>
+            <p className="text-sm text-white/85">
+              Rechnung {invoice.number} wird mit allen Rechnungsdaten aus Cleanora entfernt.
+              Die Nummer bleibt vergeben. Bei einem bereits versendeten Beleg bleibt die Kopie beim Empfänger.
+            </p>
+            <label className="flex items-start gap-2 text-sm text-white/85">
+              <input type="checkbox" className="mt-1 accent-aqua" checked={retentionConfirmed} required
+                disabled={Boolean(busy)} onChange={(event) => setRetentionConfirmed(event.target.checked)} />
+              Soweit eine Aufbewahrungspflicht besteht, habe ich eine Kopie außerhalb von Cleanora gesichert.
+            </label>
+            <div className="flex flex-wrap gap-2">
+              <button type="submit" className="rounded-md bg-red-200 px-4 py-2.5 text-sm font-semibold text-precision hover:bg-red-100 disabled:opacity-50"
+                disabled={!retentionConfirmed || Boolean(busy)}>
+                {busy === "delete" ? "Wird gelöscht…" : "Löschen bestätigen"}
+              </button>
+              <button type="button" className={secondary} disabled={Boolean(busy)} onClick={() => {
+                setRetentionConfirmed(false);
+                setConfirmDelete(false);
+              }}>Abbrechen</button>
+            </div>
+          </form>
+        )}
         {confirmArchive && (
           <div className="space-y-3 rounded-md border border-white/15 p-4">
             <p className="text-sm text-white/85">Rechnung aus der aktiven Übersicht entfernen? PDF und Zahlungsstatus bleiben im Archiv verfügbar.</p>
@@ -465,6 +502,7 @@ export default function Invoices() {
   const [draftVersion, setDraftVersion] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
+  const [downloading, setDownloading] = useState(null);
   const listRequest = useRef(0);
 
   async function load(before, archiveView = archived, invoiceYear = year) {
@@ -499,6 +537,26 @@ export default function Invoices() {
       return;
     }
     setInvoices((previous) => previous.map((invoice) => invoice.id === selected.id ? { ...invoice, ...fields } : invoice));
+  }
+
+  function removeInvoice(id) {
+    setInvoices((previous) => previous.filter((invoice) => invoice.id !== id));
+    setView("list");
+    load();
+  }
+
+  async function downloadArchived(invoice) {
+    setDownloading(invoice?.id || "all");
+    try {
+      const file = invoice ? `${invoice.number}.pdf` : "Cleanora-Rechnungsarchiv.zip";
+      const route = invoice ? `${endpoint}/${invoice.id}/pdf` : `${endpoint}/archive.zip`;
+      const { data } = await api.get(route, { responseType: "blob" });
+      saveDownload(data, file);
+    } catch (error) {
+      toast.error(await actionError(error));
+    } finally {
+      setDownloading(null);
+    }
   }
 
   function switchArchive() {
@@ -540,6 +598,11 @@ export default function Invoices() {
               <Archive size={16} /> {archived ? "Aktive Rechnungen" : "Archiv"}
             </button>
           )}
+          {view === "list" && archived && (
+            <button type="button" className={primary} onClick={() => downloadArchived()} disabled={Boolean(downloading)}>
+              <Download size={16} /> {downloading === "all" ? "Archiv wird erstellt…" : "Alle als ZIP herunterladen"}
+            </button>
+          )}
           {view === "list" && !archived && <button type="button" className={secondary} onClick={() => setView("settings")}><Settings size={16} /> Einstellungen</button>}
           {view === "list" && !archived && <button type="button" className={primary} onClick={() => setView("create")}><Plus size={16} /> Neue Rechnung</button>}
         </div>
@@ -561,7 +624,7 @@ export default function Invoices() {
             showInvoice(invoice);
           }} />
       </div>
-      {view === "detail" && <InvoiceDetail key={selected.id} invoice={selected} today={settings.today} onUpdated={updateSelected} />}
+      {view === "detail" && <InvoiceDetail key={selected.id} invoice={selected} today={settings.today} onUpdated={updateSelected} onDeleted={removeInvoice} />}
       {view === "list" && (
         <div className={sectionClass}>
           <div className="max-w-40">
@@ -574,7 +637,7 @@ export default function Invoices() {
           {invoices.length ? <div className="overflow-x-auto">
             <table className="w-full whitespace-nowrap text-left text-sm">
               <thead className="border-b border-white/15 text-white/65">
-                <tr>{["Rechnung", "Empfänger", "Datum", "Betrag", "Status"].map((label) => <th scope="col" className="px-3 py-3 font-medium" key={label}>{label}</th>)}</tr>
+                <tr>{["Rechnung", "Empfänger", "Datum", "Betrag", "Status", ...(archived ? ["Download"] : [])].map((label) => <th scope="col" className="px-3 py-3 font-medium" key={label}>{label}</th>)}</tr>
               </thead>
               <tbody className="divide-y divide-white/10">{invoices.map((invoice) => (
                 <tr key={invoice.id}>
@@ -583,6 +646,12 @@ export default function Invoices() {
                   <td className="px-3 py-3">{dateLabel(invoice.issued_on)}</td>
                   <td className="px-3 py-3">{amount(invoice.total)}</td>
                   <td className="px-3 py-3"><PaymentStatus invoice={invoice} today={settings.today} /></td>
+                  {archived && <td className="px-3 py-3">
+                    <button type="button" className={secondary} onClick={() => downloadArchived(invoice)}
+                      disabled={Boolean(downloading)} aria-label={`PDF ${invoice.number} herunterladen`}>
+                      <Download size={16} /> PDF
+                    </button>
+                  </td>}
                 </tr>
               ))}</tbody>
             </table>
