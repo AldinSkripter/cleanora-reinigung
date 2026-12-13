@@ -24,6 +24,7 @@ from invoice_pdf import build_invoice_pdf
 
 logger = logging.getLogger(__name__)
 BERLIN = ZoneInfo("Europe/Berlin")
+INVOICE_NUMBER_PATTERN = r"^RE-CL-\d{4}-(?:A-)?[0-9]{8}$"
 PAYMENT_METHOD = Literal["cash", "bank", "link"]
 TAX_MODE = Literal["small_business", "standard"]
 ShortText = Annotated[str, StringConstraints(min_length=1, max_length=120)]
@@ -112,7 +113,7 @@ class ArchiveInput(InvoiceModel):
 
 
 class DeleteInput(InvoiceModel):
-    number: Annotated[str, StringConstraints(pattern=r"^RE-CL-\d{4}-\d{8}$")]
+    number: Annotated[str, StringConstraints(pattern=INVOICE_NUMBER_PATTERN)]
     retention_confirmed: Literal[True]
 
 
@@ -256,7 +257,7 @@ def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_sm
             raise HTTPException(422, "Das Rechnungsjahr liegt in der Zukunft.")
         selected_year = year or current_year
         prefix = f"RE-CL-{selected_year:04d}-"
-        if before and not re.fullmatch(rf"{prefix}\d{{8}}", before):
+        if before and (not before.startswith(prefix) or not re.fullmatch(INVOICE_NUMBER_PATTERN, before)):
             raise HTTPException(422, "Ungültige Rechnungsnummer für das ausgewählte Jahr.")
         query = {
             "archived_at": {"$ne": None} if archived else None,
@@ -315,15 +316,18 @@ def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_sm
             "_id": invoice_id, "fingerprint": fingerprint, "bank": bank,
             "created_at": now, "created_by": admin["email"], "payment": payment,
         })
-        prefix = f"RE-CL-{today.year}-"
-        # Allocate the number in the invoice insert so retries and failed writes do not
-        # reserve unused numbers. The unique index arbitrates concurrent issuances.
+        # Series A starts after the initial Cleanora trial series. Keep the existing
+        # numbers valid while counting only the new series for the current year.
+        prefix = f"RE-CL-{today.year}-A-"
+        # The unique index arbitrates concurrent inserts without reserving failed numbers.
         for _ in range(12):
             latest = await db.invoices.find_one(
-                {"number": {"$gte": prefix, "$lt": f"RE-CL-{today.year + 1}-"}},
+                {"number": {"$gte": prefix + "00000001", "$lte": prefix + "99999999"}},
                 {"number": 1}, sort=[("number", DESCENDING)],
             )
             previous = int(latest["number"].rsplit("-", 1)[1]) if latest else 0
+            if previous == 99999999:
+                raise HTTPException(409, "Der Rechnungsnummernkreis für dieses Jahr ist ausgeschöpft.")
             invoice["number"] = f"{prefix}{previous + 1:08d}"
             try:
                 await db.invoices.insert_one(invoice)
