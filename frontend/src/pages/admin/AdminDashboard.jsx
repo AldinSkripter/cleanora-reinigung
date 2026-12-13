@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import api from "@/lib/api";
 import Logo from "@/components/Logo";
 import Seo from "@/components/Seo";
+import Invoices from "./Invoices";
 
 const inputCls =
   "w-full border border-white/15 bg-white/5 px-4 py-2.5 text-sm text-white placeholder:text-white/30 outline-none transition-colors duration-300 focus:border-white/50";
@@ -721,6 +722,7 @@ export default function AdminDashboard() {
         <div className="flex flex-wrap gap-2 border-b border-white/10">
           {[
             ["requests", "Anfragen"],
+            ["invoices", "Rechnungen"],
             ["email", "E-Mail-Einstellungen"],
             ["site", "Firmendaten"],
             ["legal", "Rechtstexte"],
@@ -739,7 +741,7 @@ export default function AdminDashboard() {
           ))}
         </div>
         <div className="mt-10">
-          {tab === "requests" ? <Requests /> : tab === "email" ? <EmailSettings /> : tab === "site" ? <SiteSettingsForm /> : tab === "legal" ? <LegalTextsForm /> : <MediaPanel />}
+          {tab === "requests" ? <Requests /> : tab === "invoices" ? <Invoices /> : tab === "email" ? <EmailSettings /> : tab === "site" ? <SiteSettingsForm /> : tab === "legal" ? <LegalTextsForm /> : <MediaPanel />}
         </div>
       </motion.main>
     </div>
