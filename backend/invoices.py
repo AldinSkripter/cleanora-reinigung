@@ -24,6 +24,7 @@ from invoice_pdf import build_invoice_pdf
 
 logger = logging.getLogger(__name__)
 BERLIN = ZoneInfo("Europe/Berlin")
+MAX_INVOICE_SEQUENCE = 99_999_999
 INVOICE_NUMBER_PATTERN = r"^RE-CL-\d{4}-(?:A-)?[0-9]{8}$"
 PAYMENT_METHOD = Literal["cash", "bank", "link"]
 TAX_MODE = Literal["small_business", "standard"]
@@ -106,6 +107,11 @@ class InvoiceInput(InvoiceModel):
 class PaymentInput(InvoiceModel):
     method: PAYMENT_METHOD
     paid_on: date
+
+
+class NumberingInput(InvoiceModel):
+    year: int = Field(strict=True, ge=1900, le=9998)
+    next_number: int = Field(strict=True, ge=1, le=MAX_INVOICE_SEQUENCE)
 
 
 class ArchiveInput(InvoiceModel):
@@ -198,6 +204,10 @@ async def create_invoice_indexes(db):
     await db.invoices.create_index("number", unique=True)
 
 
+def production_number_prefix(year):
+    return f"RE-CL-{year:04d}-A-"
+
+
 def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_smtp_message):
     router = APIRouter(prefix="/admin/invoices", dependencies=[Depends(get_admin)])
 
@@ -210,6 +220,25 @@ def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_sm
         if not invoice:
             raise HTTPException(404, "Rechnung nicht gefunden.")
         return invoice
+
+    async def minimum_next_number(prefix):
+        # Deleted records still reserve their number in the unique index.
+        latest = await db.invoices.find_one(
+            {"number": {"$gte": f"{prefix}00000001", "$lte": f"{prefix}{MAX_INVOICE_SEQUENCE:08d}"}},
+            {"number": 1}, sort=[("number", DESCENDING)],
+        )
+        return int(latest["number"].rsplit("-", 1)[1]) + 1 if latest else 1
+
+    async def configured_next_number(prefix):
+        doc = await db.settings.find_one({"_id": f"invoice-numbering:{prefix}"}, {"next_number": 1})
+        return doc["next_number"] if doc else 1
+
+    async def numbering_status(year):
+        prefix = production_number_prefix(year)
+        minimum = await minimum_next_number(prefix)
+        next_number = max(minimum, await configured_next_number(prefix))
+        return {"year": year, "prefix": prefix, "minimum": minimum,
+                "next_number": next_number if next_number <= MAX_INVOICE_SEQUENCE else None}
 
     async def invoice_fields(form, today, billing):
         issuer = issuer_from(await get_site_settings(), billing)
@@ -245,6 +274,25 @@ def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_sm
         billing = validated(BillingSettings, data)
         await db.settings.replace_one({"_id": "invoices"}, {"_id": "invoices", **billing.model_dump()}, upsert=True)
         return await settings()
+
+    @router.get("/settings/numbering")
+    async def read_numbering():
+        return await numbering_status(berlin_today().year)
+
+    @router.put("/settings/numbering")
+    async def update_numbering(data: NumberingInput):
+        year = berlin_today().year
+        if data.year != year:
+            raise HTTPException(409, "Das Rechnungsjahr hat gewechselt. Bitte Einstellungen neu laden.")
+        prefix = production_number_prefix(year)
+        minimum = await minimum_next_number(prefix)
+        if minimum > MAX_INVOICE_SEQUENCE:
+            raise HTTPException(409, "Der Rechnungsnummernkreis für dieses Jahr ist ausgeschöpft.")
+        if data.next_number < minimum:
+            raise HTTPException(409, f"Die nächste Nummer muss mindestens {prefix}{minimum:08d} sein.")
+        await db.settings.update_one({"_id": f"invoice-numbering:{prefix}"},
+                                     {"$set": {"next_number": data.next_number}}, upsert=True)
+        return await numbering_status(year)
 
     @router.get("")
     async def list_invoices(
@@ -316,19 +364,13 @@ def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_sm
             "_id": invoice_id, "fingerprint": fingerprint, "bank": bank,
             "created_at": now, "created_by": admin["email"], "payment": payment,
         })
-        # Series A starts after the initial Cleanora trial series. Keep the existing
-        # numbers valid while counting only the new series for the current year.
-        prefix = f"RE-CL-{today.year}-A-"
+        prefix = production_number_prefix(today.year)
         # The unique index arbitrates concurrent inserts without reserving failed numbers.
         for _ in range(12):
-            latest = await db.invoices.find_one(
-                {"number": {"$gte": prefix + "00000001", "$lte": prefix + "99999999"}},
-                {"number": 1}, sort=[("number", DESCENDING)],
-            )
-            previous = int(latest["number"].rsplit("-", 1)[1]) if latest else 0
-            if previous == 99999999:
+            next_number = max(await minimum_next_number(prefix), await configured_next_number(prefix))
+            if next_number > MAX_INVOICE_SEQUENCE:
                 raise HTTPException(409, "Der Rechnungsnummernkreis für dieses Jahr ist ausgeschöpft.")
-            invoice["number"] = f"{prefix}{previous + 1:08d}"
+            invoice["number"] = f"{prefix}{next_number:08d}"
             try:
                 await db.invoices.insert_one(invoice)
                 return summary(invoice, details=True)

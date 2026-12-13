@@ -151,6 +151,88 @@ function BillingSettings({ settings, onSaved, onBack }) {
   );
 }
 
+function InvoiceNumberingSettings() {
+  const [numbering, setNumbering] = useState(null);
+  const [nextNumber, setNextNumber] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const path = `${endpoint}/settings/numbering`;
+
+  function apply(data) {
+    setNumbering(data);
+    setNextNumber(data.next_number === null ? "" : String(data.next_number));
+  }
+
+  async function load(signal) {
+    setLoadError("");
+    try {
+      const { data } = await api.get(path, { signal });
+      apply(data);
+    } catch (error) {
+      if (!signal?.aborted) setLoadError(errorMessage(error));
+    }
+  }
+
+  useEffect(() => {
+    const controller = new AbortController();
+    load(controller.signal);
+    return () => controller.abort();
+  }, []);
+
+  async function save(event) {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      const { data } = await api.put(path, { year: numbering.year, next_number: Number(nextNumber) });
+      apply(data);
+      toast.success("Nächste Rechnungsnummer gespeichert.");
+    } catch (error) {
+      toast.error(errorMessage(error));
+      if (error?.response?.status === 409) await load();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const validNumber = numbering && nextNumber !== "" && Number.isInteger(Number(nextNumber))
+    && Number(nextNumber) >= numbering.minimum && Number(nextNumber) <= 99999999;
+
+  return (
+    <form className={sectionClass} onSubmit={save}>
+      <h3 className="text-lg font-semibold">Rechnungsnummern</h3>
+      {loadError ? (
+        <div className="space-y-3">
+          <p role="alert" className="text-sm text-amber-200">{loadError}</p>
+          <button type="button" className={secondary} onClick={() => load()}>Erneut laden</button>
+        </div>
+      ) : !numbering ? (
+        <p role="status" className="text-sm text-white/65">Rechnungsnummern werden geladen…</p>
+      ) : numbering.next_number === null ? (
+        <p className="text-sm text-amber-200">Der Nummernkreis für {numbering.year} ist ausgeschöpft.</p>
+      ) : (
+        <>
+          <p className="text-sm text-white/65">
+            Diese Einstellung gilt für {numbering.year}. Nach jeder ausgestellten Rechnung zählt Cleanora automatisch weiter.
+            Im neuen Jahr beginnt eine neue Jahresfolge bei 1.
+          </p>
+          <div className="grid items-end gap-3 sm:grid-cols-[minmax(0,14rem)_1fr]">
+            <Field label="Nächste laufende Nummer" type="number" min={numbering.minimum} max="99999999" step="1"
+              value={nextNumber} onChange={(event) => setNextNumber(event.target.value)} required disabled={busy} />
+            <p className="pb-2 text-sm text-white/75" aria-live="polite">
+              {validNumber ? <strong>{numbering.prefix}{String(Number(nextNumber)).padStart(8, "0")}</strong> : (
+                <>Kleinste verfügbare Nummer: {numbering.minimum}</>
+              )}
+            </p>
+          </div>
+          <button type="submit" className={primary} disabled={busy || !validNumber}>
+            {busy ? "Wird gespeichert…" : "Nächste Nummer speichern"}
+          </button>
+        </>
+      )}
+    </form>
+  );
+}
+
 function InvoiceForm({ settings, onIssued, onSettings }) {
   const [form, setForm] = useState(() => asDraft(settings));
   const [saving, setSaving] = useState("");
@@ -624,7 +706,12 @@ export default function Invoices() {
           {view === "list" && !archived && <button type="button" className={primary} onClick={() => setView("create")}><Plus size={16} /> Neue Rechnung</button>}
         </div>
       </header>
-      {view === "settings" && <BillingSettings settings={settings} onSaved={setSettings} onBack={() => setView("list")} />}
+      {view === "settings" && (
+        <>
+          <InvoiceNumberingSettings />
+          <BillingSettings settings={settings} onSaved={setSettings} onBack={() => setView("list")} />
+        </>
+      )}
       <div hidden={view !== "create"}>
         <InvoiceForm settings={settings} onSettings={() => setView("settings")}
           key={draftVersion} onIssued={(invoice) => {
