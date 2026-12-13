@@ -1,0 +1,348 @@
+"""Authenticated issuance, delivery and payment recording for Cleanora invoices."""
+
+import hashlib
+import logging
+import re
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
+from email.message import EmailMessage
+from typing import Annotated, Literal
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Response
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, HttpUrl, StringConstraints, ValidationError, model_validator
+from pymongo import DESCENDING, ReturnDocument
+from pymongo.errors import DuplicateKeyError
+from starlette.concurrency import run_in_threadpool
+
+from invoice_pdf import PAYMENT_LABELS, build_invoice_pdf, euros
+
+logger = logging.getLogger(__name__)
+BERLIN = ZoneInfo("Europe/Berlin")
+PAYMENT_METHOD = Literal["cash", "bank", "link"]
+TAX_MODE = Literal["small_business", "standard"]
+ShortText = Annotated[str, StringConstraints(min_length=1, max_length=120)]
+Money = Annotated[Decimal, Field(ge=0, le=9999999, decimal_places=2, allow_inf_nan=False)]
+EEA = set("AT BE BG HR CY CZ DK EE FI FR DE GR HU IS IE IT LV LI LT LU MT NL NO PL PT RO SK SI ES SE".split())
+
+
+class InvoiceModel(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+
+class BillingSettings(InvoiceModel):
+    tax_mode: TAX_MODE | None = None
+    tax_number: str = Field(default="", max_length=40, pattern=r"^[A-Za-z0-9 /-]*$")
+    bank_holder: str = Field(default="", max_length=70, pattern=r"^[^\x00-\x1f\x7f]*$")
+    iban: str = Field(default="", max_length=42, pattern=r"^[A-Za-z0-9 ]*$")
+    bic: str = Field(default="", max_length=11, pattern=r"^([A-Za-z]{6}[A-Za-z0-9]{2}([A-Za-z0-9]{3})?)?$")
+    due_days: int = Field(default=14, ge=0, le=365)
+
+    @model_validator(mode="after")
+    def normalize_bank(self):
+        self.iban = self.iban.replace(" ", "").upper()
+        self.bic = self.bic.upper()
+        if self.iban:
+            valid = re.fullmatch(r"[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}", self.iban)
+            digits = "".join(str(ord(c) - 55) if c.isalpha() else c for c in self.iban[4:] + self.iban[:4])
+            if not valid or int(digits) % 97 != 1 or not 2 <= int(self.iban[2:4]) <= 98:
+                raise ValueError("Bitte eine gültige IBAN eingeben.")
+            if self.iban.startswith("DE") and not re.fullmatch(r"DE[0-9]{20}", self.iban):
+                raise ValueError("Eine deutsche IBAN muss 22 Stellen haben.")
+            if not self.bank_holder or (self.iban[:2] not in EEA and not self.bic):
+                raise ValueError("Bitte Kontoinhaber und bei Bedarf den BIC hinterlegen.")
+            if self.bic and self.bic[4:6] != self.iban[:2]:
+                raise ValueError("Die Länderkennung von IBAN und BIC muss übereinstimmen.")
+        return self
+
+
+class InvoiceItem(InvoiceModel):
+    description: Annotated[str, StringConstraints(min_length=1, max_length=300)]
+    quantity: Annotated[Decimal, Field(gt=0, le=10000, decimal_places=2, allow_inf_nan=False)]
+    unit: Literal["Std.", "Pauschale", "Stk.", "m²", "Einsatz"]
+    unit_price: Money
+
+
+class InvoiceInput(InvoiceModel):
+    request_id: UUID
+    customer_name: ShortText
+    customer_company: str = Field(default="", max_length=120)
+    customer_street: ShortText
+    customer_city: ShortText
+    customer_country: ShortText = "Deutschland"
+    customer_email: EmailStr | None = None
+    service_from: date
+    service_to: date | None = None
+    service_address: str = Field(default="", max_length=200)
+    items: list[InvoiceItem] = Field(min_length=1, max_length=50)
+    discount: Money = Decimal(0)
+    due_date: date | None = None
+    payment_method: PAYMENT_METHOD
+    payment_url: Annotated[HttpUrl, Field(max_length=512)] | None = None
+    paid_on: date | None = None
+    notes: str = Field(default="", max_length=600)
+
+    @model_validator(mode="after")
+    def check_payment_and_dates(self):
+        if self.service_to and self.service_to < self.service_from:
+            raise ValueError("Das Ende des Leistungszeitraums muss am oder nach dem Beginn liegen.")
+        if self.payment_url and (
+            self.payment_url.scheme != "https" or self.payment_url.username or self.payment_url.password
+        ):
+            raise ValueError("Bitte einen HTTPS-Zahlungslink ohne Zugangsdaten eingeben.")
+        if self.payment_method == "link" and not self.paid_on and not self.payment_url:
+            raise ValueError("Für eine offene Online-Zahlung ist ein Zahlungslink erforderlich.")
+        if self.payment_method != "link" and self.payment_url:
+            raise ValueError("Der Zahlungslink gehört zur Zahlungsart Online-Zahlungslink.")
+        return self
+
+
+class PaymentInput(InvoiceModel):
+    method: PAYMENT_METHOD
+    paid_on: date
+
+
+class DeliveryInput(InvoiceModel):
+    to: EmailStr | None = None
+
+
+def validated(model, data):
+    try:
+        return model.model_validate(data)
+    except ValidationError as exc:
+        error = exc.errors(include_url=False, include_context=False, include_input=False)[0]
+        field = ".".join(map(str, error["loc"]))
+        message = error["msg"].removeprefix("Value error, ")
+        raise HTTPException(422, f"{field}: {message}" if field else message) from None
+
+
+def berlin_today():
+    return datetime.now(BERLIN).date()
+
+
+def as_cents(amount):
+    return int((amount * 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+
+
+def invoice_amounts(form, tax_mode):
+    items = [
+        {
+            "description": item.description,
+            "quantity": format(item.quantity.normalize(), "f"),
+            "unit": item.unit,
+            "unit_price": as_cents(item.unit_price),
+            "total": as_cents(item.quantity * item.unit_price),
+        }
+        for item in form.items
+    ]
+    subtotal = sum(item["total"] for item in items)
+    discount = as_cents(form.discount)
+    if not discount < subtotal <= 999999999:
+        raise HTTPException(422, "Der Betrag nach Abzug des Rabatts muss positiv sein. Der Nettobetrag darf 9.999.999,99 EUR nicht überschreiten.")
+    net = subtotal - discount
+    vat = (net * 19 + 50) // 100 if tax_mode == "standard" else 0
+    return {"items": items, "subtotal": subtotal, "discount": discount, "net": net, "vat": vat, "total": net + vat}
+
+
+def issuer_from(site, settings):
+    issuer = {key: site[key].strip() for key in ("legal_name", "owner_name", "street", "city", "public_email", "phone", "ust_id")}
+    vat_id = issuer.pop("ust_id")
+    issuer["tax_id"] = vat_id or settings.tax_number
+    issuer["tax_label"] = "USt-IdNr." if vat_id else "Steuernummer"
+    if not all(issuer[key] for key in ("legal_name", "owner_name", "street", "city", "tax_id")) or issuer["street"] == "Musterstraße 12":
+        raise HTTPException(422, "Bitte zuerst vollständige Firmendaten und eine Steuernummer oder USt-IdNr. hinterlegen.")
+    if not settings.tax_mode:
+        raise HTTPException(422, "Bitte zuerst die Besteuerung in den Rechnungseinstellungen auswählen.")
+    return issuer
+
+
+def summary(invoice, *, details=False):
+    result = {
+        "id": invoice["_id"],
+        "number": invoice["number"],
+        "customer_name": invoice["customer_name"],
+        "customer_company": invoice["customer_company"],
+        "customer_email": invoice["customer_email"],
+        "issued_on": invoice["issued_on"],
+        "due_date": invoice["due_date"],
+        "payment_method": invoice["payment_method"],
+        "payment": invoice.get("payment"),
+        "total": invoice["total"],
+        "sent_at": invoice.get("sent_at"),
+        "sent_to": invoice.get("sent_to"),
+    }
+    if details:
+        result.update({key: invoice[key] for key in ("customer_street", "customer_city", "customer_country",
+                       "service_from", "service_to", "service_address", "items", "discount", "notes",
+                       "tax_mode", "subtotal", "net", "vat", "payment_url")})
+    return result
+
+
+async def create_invoice_indexes(db):
+    await db.invoices.create_index("number", unique=True)
+
+
+def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_smtp_message):
+    router = APIRouter(prefix="/admin/invoices", dependencies=[Depends(get_admin)])
+
+    async def billing_settings():
+        doc = await db.settings.find_one({"_id": "invoices"}, {"_id": 0}) or {}
+        return BillingSettings.model_validate(doc)
+
+    async def invoice_by_id(invoice_id):
+        invoice = await db.invoices.find_one({"_id": str(invoice_id)})
+        if not invoice:
+            raise HTTPException(404, "Rechnung nicht gefunden.")
+        return invoice
+
+    @router.get("/settings")
+    async def settings():
+        billing = await billing_settings()
+        site = await get_site_settings()
+        try:
+            issuer_from(site, billing)
+            setup_required = None
+        except HTTPException as exc:
+            setup_required = exc.detail
+        return {"billing": billing, "site": site, "setup_required": setup_required, "today": berlin_today()}
+
+    @router.put("/settings")
+    async def update_settings(data: dict = Body(...)):
+        billing = validated(BillingSettings, data)
+        await db.settings.replace_one({"_id": "invoices"}, {"_id": "invoices", **billing.model_dump()}, upsert=True)
+        return await settings()
+
+    @router.get("")
+    async def list_invoices(before: str | None = None):
+        query = {}
+        if before:
+            if not re.fullmatch(r"RE-CL-\d{4}-\d{8}", before):
+                raise HTTPException(422, "Ungültige Rechnungsnummer.")
+            query["number"] = {"$lt": before}
+        docs = await db.invoices.find(query).sort("number", DESCENDING).limit(26).to_list(length=26)
+        return {"invoices": [summary(doc) for doc in docs[:25]], "next": docs[24]["number"] if len(docs) > 25 else None}
+
+    @router.post("", status_code=201)
+    async def issue(data: dict = Body(...), admin=Depends(get_admin)):
+        form = validated(InvoiceInput, data)
+        payload = form.model_dump_json(exclude={"request_id"})
+        fingerprint = hashlib.sha256(payload.encode()).hexdigest()
+        invoice_id = str(form.request_id)
+
+        def replay(existing):
+            if existing["fingerprint"] != fingerprint:
+                raise HTTPException(409, "Diese Rechnungsanfrage wurde bereits mit anderen Angaben gespeichert. Bitte die Rechnungsliste prüfen.")
+            return summary(existing, details=True)
+
+        existing = await db.invoices.find_one({"_id": invoice_id})
+        if existing:
+            return replay(existing)
+
+        today = berlin_today()
+        billing = await billing_settings()
+        issuer = issuer_from(await get_site_settings(), billing)
+        due_date = form.due_date or today + timedelta(days=billing.due_days)
+        if due_date < today or (form.paid_on and form.paid_on > today):
+            raise HTTPException(422, "Fälligkeit darf nicht vor dem Rechnungsdatum und Zahlung nicht in der Zukunft liegen.")
+        bank = None
+        if form.payment_method == "bank" and not form.paid_on:
+            if not billing.iban:
+                raise HTTPException(422, "Bitte zuerst die Bankverbindung in den Rechnungseinstellungen hinterlegen.")
+            bank = {"holder": billing.bank_holder, "iban": billing.iban, "bic": billing.bic}
+        amounts = invoice_amounts(form, billing.tax_mode)
+        now = datetime.now(timezone.utc)
+        payment = {"method": form.payment_method, "paid_on": form.paid_on.isoformat(),
+                   "recorded_by": admin["email"], "recorded_at": now.isoformat()} if form.paid_on else None
+        invoice = {
+            **form.model_dump(mode="json", exclude={"request_id", "items", "discount", "due_date", "paid_on"}),
+            **amounts, "_id": invoice_id, "fingerprint": fingerprint, "issuer": issuer, "bank": bank,
+            "tax_mode": billing.tax_mode, "issued_on": today.isoformat(), "due_date": due_date.isoformat(),
+            "created_at": now, "created_by": admin["email"], "payment": payment,
+        }
+        prefix = f"RE-CL-{today.year}-"
+        # Allocate the number in the invoice insert so retries and failed writes do not
+        # reserve unused numbers. The unique index arbitrates concurrent issuances.
+        for _ in range(12):
+            latest = await db.invoices.find_one(
+                {"number": {"$gte": prefix, "$lt": f"RE-CL-{today.year + 1}-"}},
+                {"number": 1}, sort=[("number", DESCENDING)],
+            )
+            previous = int(latest["number"].rsplit("-", 1)[1]) if latest else 0
+            invoice["number"] = f"{prefix}{previous + 1:08d}"
+            try:
+                await db.invoices.insert_one(invoice)
+                return summary(invoice, details=True)
+            except DuplicateKeyError:
+                existing = await db.invoices.find_one({"_id": invoice_id})
+                if existing:
+                    return replay(existing)
+        raise HTTPException(503, "Die Rechnungsnummer konnte derzeit nicht vergeben werden. Bitte erneut versuchen.")
+
+    @router.get("/{invoice_id}")
+    async def detail(invoice_id: UUID):
+        return summary(await invoice_by_id(invoice_id), details=True)
+
+    @router.get("/{invoice_id}/pdf")
+    async def download(invoice_id: UUID):
+        invoice = await invoice_by_id(invoice_id)
+        pdf = await run_in_threadpool(build_invoice_pdf, invoice)
+        return Response(pdf, media_type="application/pdf", headers={
+            "Content-Disposition": f'attachment; filename="{invoice["number"]}.pdf"',
+            "Cache-Control": "private, no-store",
+        })
+
+    @router.post("/{invoice_id}/payment")
+    async def record_payment(invoice_id: UUID, data: dict = Body(...), admin=Depends(get_admin)):
+        form = validated(PaymentInput, data)
+        if form.paid_on > berlin_today():
+            raise HTTPException(422, "Das Zahlungsdatum darf nicht in der Zukunft liegen.")
+        payment = {"method": form.method, "paid_on": form.paid_on.isoformat(), "recorded_by": admin["email"],
+                   "recorded_at": datetime.now(timezone.utc).isoformat()}
+        updated = await db.invoices.find_one_and_update(
+            {"_id": str(invoice_id), "payment": None}, {"$set": {"payment": payment}},
+            return_document=ReturnDocument.AFTER,
+        )
+        if updated:
+            return summary(updated)
+        existing = await invoice_by_id(invoice_id)
+        if (existing["payment"]["method"], existing["payment"]["paid_on"]) == (payment["method"], payment["paid_on"]):
+            return summary(existing)
+        raise HTTPException(409, "Für diese Rechnung wurde bereits eine Zahlung erfasst.")
+
+    @router.post("/{invoice_id}/send")
+    async def send(invoice_id: UUID, data: dict = Body(...)):
+        form = validated(DeliveryInput, data)
+        invoice = await invoice_by_id(invoice_id)
+        recipient = form.to or invoice["customer_email"]
+        if not recipient:
+            raise HTTPException(422, "Bitte die E-Mail-Adresse des Empfängers eingeben.")
+        cfg = await get_email_settings(with_password=True)
+        if not all(cfg[key] for key in ("smtp_host", "smtp_user", "smtp_password")):
+            raise HTTPException(503, "Bitte zuerst den SMTP-Versand unter E-Mail-Einstellungen einrichten.")
+
+        issuer = invoice["issuer"]
+        number = invoice["number"]
+        msg = EmailMessage()
+        msg["From"] = cfg["smtp_from"] or cfg["smtp_user"]
+        msg["To"] = recipient
+        if issuer["public_email"]:
+            msg["Reply-To"] = issuer["public_email"]
+        msg["Subject"] = f"{issuer['legal_name']} · Rechnung {number}"
+        payment = invoice.get("payment")
+        status = (f"Zahlung erhalten ({PAYMENT_LABELS[payment['method']]})." if payment
+                  else "Zahlungsinformationen finden Sie auf der beigefügten Rechnung.")
+        msg.set_content(f"Guten Tag,\n\nanbei erhalten Sie die Rechnung {number} über {euros(invoice['total'])}.\n"
+                        f"{status}\n\nMit freundlichen Grüßen\n{issuer['legal_name']}")
+        pdf = await run_in_threadpool(build_invoice_pdf, invoice)
+        msg.add_attachment(pdf, maintype="application", subtype="pdf", filename=f"{number}.pdf")
+        try:
+            await send_smtp_message(msg, cfg)
+        except Exception as exc:
+            logger.warning("SMTP-Rechnungsversand fehlgeschlagen: %s (%s)", number, type(exc).__name__)
+            raise HTTPException(502, "Die Rechnung konnte per E-Mail nicht gesendet werden.") from None
+        delivery = {"sent_to": recipient, "sent_at": datetime.now(timezone.utc).isoformat()}
+        await db.invoices.update_one({"_id": str(invoice_id)}, {"$set": delivery})
+        return delivery
+
+    return router

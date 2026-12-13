@@ -24,6 +24,8 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from starlette.middleware.cors import CORSMiddleware
 
+from invoices import create_invoice_indexes, invoice_router
+
 mongo_url = os.environ["MONGO_URL"]
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ["DB_NAME"]]
@@ -298,10 +300,15 @@ async def send_email(data: ContactInput) -> bool:
     if not cfg["smtp_host"] or not cfg["smtp_user"] or not cfg["smtp_password"]:
         logger.warning("SMTP nicht konfiguriert — Anfrage wurde nur in der Datenbank gespeichert")
         return False
+    await send_smtp_message(build_email(data, cfg), cfg)
+    return True
+
+
+async def send_smtp_message(message: EmailMessage, cfg: dict):
     if cfg["use_tls"] and cfg["start_tls"]:
         raise RuntimeError("use_tls und start_tls schließen sich aus")
     await aiosmtplib.send(
-        build_email(data, cfg),
+        message,
         hostname=cfg["smtp_host"],
         port=cfg["smtp_port"],
         username=cfg["smtp_user"],
@@ -310,7 +317,6 @@ async def send_email(data: ContactInput) -> bool:
         start_tls=cfg["start_tls"],
         timeout=20,
     )
-    return True
 
 
 @api_router.post("/contact")
@@ -531,6 +537,7 @@ async def startup():
     await db.users.create_index("email", unique=True)
     await db.login_attempts.create_index("last_attempt", expireAfterSeconds=86400)
     await db.contact_requests.create_index("created_at")
+    await create_invoice_indexes(db)
 
 
 @app.on_event("shutdown")
@@ -538,6 +545,7 @@ async def shutdown_db_client():
     client.close()
 
 
+api_router.include_router(invoice_router(db, get_admin, get_site_settings, get_email_settings, send_smtp_message))
 app.include_router(api_router)
 
 app.add_middleware(
