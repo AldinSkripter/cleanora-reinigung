@@ -5,7 +5,6 @@ import logging
 import re
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from email.message import EmailMessage
 from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -16,7 +15,8 @@ from pymongo import ASCENDING, DESCENDING, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 from starlette.concurrency import run_in_threadpool
 
-from invoice_pdf import PAYMENT_LABELS, build_invoice_pdf, euros
+from invoice_email import build_invoice_email
+from invoice_pdf import build_invoice_pdf
 
 logger = logging.getLogger(__name__)
 BERLIN = ZoneInfo("Europe/Berlin")
@@ -369,21 +369,11 @@ def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_sm
         if not all(cfg[key] for key in ("smtp_host", "smtp_user", "smtp_password")):
             raise HTTPException(503, "Bitte zuerst den SMTP-Versand unter E-Mail-Einstellungen einrichten.")
 
-        issuer = invoice["issuer"]
         number = invoice["number"]
-        msg = EmailMessage()
-        msg["From"] = cfg["smtp_from"] or cfg["smtp_user"]
-        msg["To"] = recipient
-        if issuer["public_email"]:
-            msg["Reply-To"] = issuer["public_email"]
-        msg["Subject"] = f"{issuer['legal_name']} · Rechnung {number}"
-        payment = invoice.get("payment")
-        status = (f"Zahlung erhalten ({PAYMENT_LABELS[payment['method']]})." if payment
-                  else "Zahlungsinformationen finden Sie auf der beigefügten Rechnung.")
-        msg.set_content(f"Guten Tag,\n\nanbei erhalten Sie die Rechnung {number} über {euros(invoice['total'])}.\n"
-                        f"{status}\n\nMit freundlichen Grüßen\n{issuer['legal_name']}")
         pdf = await run_in_threadpool(build_invoice_pdf, invoice)
-        msg.add_attachment(pdf, maintype="application", subtype="pdf", filename=f"{number}.pdf")
+        msg = await run_in_threadpool(
+            build_invoice_email, invoice, recipient, cfg["smtp_from"] or cfg["smtp_user"], pdf,
+        )
         try:
             await send_smtp_message(msg, cfg)
         except Exception as exc:
