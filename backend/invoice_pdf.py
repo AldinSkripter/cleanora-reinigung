@@ -111,13 +111,14 @@ def _payment(invoice):
     ])]
 
 
-def build_invoice_pdf(invoice):
+def build_invoice_pdf(invoice, *, preview=False):
     output = BytesIO()
     issuer = invoice["issuer"]
-    number = invoice["number"]
+    number = "TEST · KEINE ZAHLUNG" if preview else invoice["number"]
+    heading = "TESTRECHNUNG" if preview else "RECHNUNG"
     doc = SimpleDocTemplate(
         output, pagesize=A4, leftMargin=MARGIN, rightMargin=MARGIN, topMargin=44, bottomMargin=88,
-        title=f"Rechnung {number}", author=issuer["legal_name"],
+        title="Cleanora Testrechnung" if preview else f"Rechnung {number}", author=issuer["legal_name"],
     )
     sender = " · ".join((issuer["legal_name"], issuer["street"], issuer["city"]))
     recipient = "\n".join(filter(None, (invoice["customer_company"], invoice["customer_name"],
@@ -130,7 +131,7 @@ def build_invoice_pdf(invoice):
         issuer["legal_name"], size=17, bold=True, color=TEAL,
     )
     story = [
-        _table([[logo, [_p("RECHNUNG", size=23, bold=True, right=True), _p(number, size=11, color=TEAL, right=True)]]],
+        _table([[logo, [_p(heading, size=23, bold=True, right=True), _p(number, size=11, color=TEAL, right=True)]]],
                [WIDTH * 0.53, WIDTH * 0.47]),
         Spacer(1, 26),
         _p(sender, size=8, color=MUTED),
@@ -180,7 +181,10 @@ def build_invoice_pdf(invoice):
     story.append(KeepTogether(summary))
     if invoice["notes"]:
         story.extend([Spacer(1, 12), _p(invoice["notes"], color=MUTED)])
-    story.append(KeepTogether([Spacer(1, 16), *_payment(invoice)]))
+    if preview:
+        story.extend([Spacer(1, 16), _p("Nur zur Vorschau. Dieses Dokument enthält keine Zahlungsaufforderung.", bold=True)])
+    else:
+        story.append(KeepTogether([Spacer(1, 16), *_payment(invoice)]))
 
     def decorate(canvas, page):
         canvas.setFillColor(TEAL)

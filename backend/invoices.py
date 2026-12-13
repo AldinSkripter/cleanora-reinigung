@@ -10,9 +10,9 @@ from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, HttpUrl, StringConstraints, ValidationError, model_validator
-from pymongo import DESCENDING, ReturnDocument
+from pymongo import ASCENDING, DESCENDING, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 from starlette.concurrency import run_in_threadpool
 
@@ -91,8 +91,6 @@ class InvoiceInput(InvoiceModel):
             self.payment_url.scheme != "https" or self.payment_url.username or self.payment_url.password
         ):
             raise ValueError("Bitte einen HTTPS-Zahlungslink ohne Zugangsdaten eingeben.")
-        if self.payment_method == "link" and not self.paid_on and not self.payment_url:
-            raise ValueError("Für eine offene Online-Zahlung ist ein Zahlungslink erforderlich.")
         if self.payment_method != "link" and self.payment_url:
             raise ValueError("Der Zahlungslink gehört zur Zahlungsart Online-Zahlungslink.")
         return self
@@ -101,6 +99,10 @@ class InvoiceInput(InvoiceModel):
 class PaymentInput(InvoiceModel):
     method: PAYMENT_METHOD
     paid_on: date
+
+
+class ArchiveInput(InvoiceModel):
+    archived: bool = Field(strict=True)
 
 
 class DeliveryInput(InvoiceModel):
@@ -171,6 +173,7 @@ def summary(invoice, *, details=False):
         "total": invoice["total"],
         "sent_at": invoice.get("sent_at"),
         "sent_to": invoice.get("sent_to"),
+        "archived_at": invoice.get("archived_at"),
     }
     if details:
         result.update({key: invoice[key] for key in ("customer_street", "customer_city", "customer_country",
@@ -196,6 +199,24 @@ def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_sm
             raise HTTPException(404, "Rechnung nicht gefunden.")
         return invoice
 
+    async def invoice_fields(form, today, billing):
+        issuer = issuer_from(await get_site_settings(), billing)
+        due_date = form.due_date or today + timedelta(days=billing.due_days)
+        if due_date < today or (form.paid_on and form.paid_on > today):
+            raise HTTPException(422, "Fälligkeit darf nicht vor dem Rechnungsdatum und Zahlung nicht in der Zukunft liegen.")
+        return {
+            **form.model_dump(mode="json", exclude={"request_id", "items", "discount", "due_date", "paid_on"}),
+            **invoice_amounts(form, billing.tax_mode), "issuer": issuer, "tax_mode": billing.tax_mode,
+            "issued_on": today.isoformat(), "due_date": due_date.isoformat(),
+        }
+
+    async def pdf_response(invoice, filename, *, preview=False):
+        pdf = await run_in_threadpool(build_invoice_pdf, invoice, preview=preview)
+        return Response(pdf, media_type="application/pdf", headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+        })
+
     @router.get("/settings")
     async def settings():
         billing = await billing_settings()
@@ -214,14 +235,37 @@ def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_sm
         return await settings()
 
     @router.get("")
-    async def list_invoices(before: str | None = None):
-        query = {}
-        if before:
-            if not re.fullmatch(r"RE-CL-\d{4}-\d{8}", before):
-                raise HTTPException(422, "Ungültige Rechnungsnummer.")
-            query["number"] = {"$lt": before}
+    async def list_invoices(
+        before: str | None = None,
+        archived: bool = False,
+        year: Annotated[int | None, Query(ge=1900, le=9998)] = None,
+    ):
+        current_year = berlin_today().year
+        if year and year > current_year:
+            raise HTTPException(422, "Das Rechnungsjahr liegt in der Zukunft.")
+        selected_year = year or current_year
+        prefix = f"RE-CL-{selected_year:04d}-"
+        if before and not re.fullmatch(rf"{prefix}\d{{8}}", before):
+            raise HTTPException(422, "Ungültige Rechnungsnummer für das ausgewählte Jahr.")
+        query = {
+            "archived_at": {"$ne": None} if archived else None,
+            "number": {"$gte": prefix, "$lt": before or f"RE-CL-{selected_year + 1:04d}-"},
+        }
         docs = await db.invoices.find(query).sort("number", DESCENDING).limit(26).to_list(length=26)
-        return {"invoices": [summary(doc) for doc in docs[:25]], "next": docs[24]["number"] if len(docs) > 25 else None}
+        earliest = await db.invoices.find_one({}, {"number": 1}, sort=[("number", ASCENDING)])
+        first_year = int(earliest["number"].split("-")[2]) if earliest else current_year
+        return {
+            "invoices": [summary(doc) for doc in docs[:25]],
+            "next": docs[24]["number"] if len(docs) > 25 else None,
+            "year": selected_year,
+            "years": list(range(current_year, min(first_year, selected_year) - 1, -1)),
+        }
+
+    @router.post("/preview")
+    async def preview_invoice(data: dict = Body(...)):
+        form = validated(InvoiceInput, data)
+        invoice = await invoice_fields(form, berlin_today(), await billing_settings())
+        return await pdf_response(invoice, "Cleanora-Testrechnung.pdf", preview=True)
 
     @router.post("", status_code=201)
     async def issue(data: dict = Body(...), admin=Depends(get_admin)):
@@ -241,25 +285,22 @@ def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_sm
 
         today = berlin_today()
         billing = await billing_settings()
-        issuer = issuer_from(await get_site_settings(), billing)
-        due_date = form.due_date or today + timedelta(days=billing.due_days)
-        if due_date < today or (form.paid_on and form.paid_on > today):
-            raise HTTPException(422, "Fälligkeit darf nicht vor dem Rechnungsdatum und Zahlung nicht in der Zukunft liegen.")
+        invoice = await invoice_fields(form, today, billing)
         bank = None
-        if form.payment_method == "bank" and not form.paid_on:
-            if not billing.iban:
-                raise HTTPException(422, "Bitte zuerst die Bankverbindung in den Rechnungseinstellungen hinterlegen.")
-            bank = {"holder": billing.bank_holder, "iban": billing.iban, "bic": billing.bic}
-        amounts = invoice_amounts(form, billing.tax_mode)
+        if not form.paid_on:
+            if form.payment_method == "bank":
+                if not billing.iban:
+                    raise HTTPException(422, "Bitte zuerst die Bankverbindung in den Rechnungseinstellungen hinterlegen.")
+                bank = {"holder": billing.bank_holder, "iban": billing.iban, "bic": billing.bic}
+            if form.payment_method == "link" and not form.payment_url:
+                raise HTTPException(422, "Für eine offene Online-Zahlung ist ein Zahlungslink erforderlich.")
         now = datetime.now(timezone.utc)
         payment = {"method": form.payment_method, "paid_on": form.paid_on.isoformat(),
                    "recorded_by": admin["email"], "recorded_at": now.isoformat()} if form.paid_on else None
-        invoice = {
-            **form.model_dump(mode="json", exclude={"request_id", "items", "discount", "due_date", "paid_on"}),
-            **amounts, "_id": invoice_id, "fingerprint": fingerprint, "issuer": issuer, "bank": bank,
-            "tax_mode": billing.tax_mode, "issued_on": today.isoformat(), "due_date": due_date.isoformat(),
+        invoice.update({
+            "_id": invoice_id, "fingerprint": fingerprint, "bank": bank,
             "created_at": now, "created_by": admin["email"], "payment": payment,
-        }
+        })
         prefix = f"RE-CL-{today.year}-"
         # Allocate the number in the invoice insert so retries and failed writes do not
         # reserve unused numbers. The unique index arbitrates concurrent issuances.
@@ -283,14 +324,21 @@ def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_sm
     async def detail(invoice_id: UUID):
         return summary(await invoice_by_id(invoice_id), details=True)
 
+    @router.put("/{invoice_id}/archive")
+    async def set_archive(invoice_id: UUID, data: ArchiveInput, admin=Depends(get_admin)):
+        query = {"_id": str(invoice_id), "archived_at": None if data.archived else {"$ne": None}}
+        if data.archived:
+            change = {"$set": {"archived_at": datetime.now(timezone.utc).isoformat(),
+                               "archived_by": admin["email"]}}
+        else:
+            change = {"$unset": {"archived_at": "", "archived_by": ""}}
+        updated = await db.invoices.find_one_and_update(query, change, return_document=ReturnDocument.AFTER)
+        return summary(updated if updated is not None else await invoice_by_id(invoice_id))
+
     @router.get("/{invoice_id}/pdf")
     async def download(invoice_id: UUID):
         invoice = await invoice_by_id(invoice_id)
-        pdf = await run_in_threadpool(build_invoice_pdf, invoice)
-        return Response(pdf, media_type="application/pdf", headers={
-            "Content-Disposition": f'attachment; filename="{invoice["number"]}.pdf"',
-            "Cache-Control": "private, no-store",
-        })
+        return await pdf_response(invoice, f'{invoice["number"]}.pdf')
 
     @router.post("/{invoice_id}/payment")
     async def record_payment(invoice_id: UUID, data: dict = Body(...), admin=Depends(get_admin)):

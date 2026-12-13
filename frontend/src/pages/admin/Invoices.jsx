@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { ArrowLeft, Check, Download, FileText, Mail, Plus, Settings, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Archive, ArchiveRestore, ArrowLeft, Check, Download, FileText, Mail, Plus, Settings, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import api from "@/lib/api";
 
@@ -36,6 +36,27 @@ function asDraft(settings) {
 function errorMessage(error) {
   if (typeof error?.response?.data?.detail === "string") return error.response.data.detail;
   return "Der Vorgang ist fehlgeschlagen. Bitte erneut versuchen.";
+}
+
+function downloadPdf(data, filename) {
+  const url = URL.createObjectURL(data);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function actionError(error) {
+  if (error?.response?.data instanceof Blob) {
+    try {
+      const detail = JSON.parse(await error.response.data.text()).detail;
+      if (typeof detail === "string") return detail;
+    } catch {
+      // A proxy can return a non-JSON error for a PDF download.
+    }
+  }
+  return errorMessage(error);
 }
 
 function Field({ label, wide = false, ...props }) {
@@ -116,7 +137,7 @@ function BillingSettings({ settings, onSaved, onBack }) {
 
 function InvoiceForm({ settings, onIssued, onSettings }) {
   const [form, setForm] = useState(() => asDraft(settings));
-  const [saving, setSaving] = useState(false);
+  const [saving, setSaving] = useState("");
   const set = (key) => (event) => {
     const value = event.target.type === "checkbox" ? event.target.checked : event.target.value;
     setForm((current) => ({ ...current, [key]: value }));
@@ -136,30 +157,37 @@ function InvoiceForm({ settings, onIssued, onSettings }) {
 
   async function issue(event) {
     event.preventDefault();
-    setSaving(true);
+    const testPdf = event.nativeEvent.submitter?.value === "preview";
+    setSaving(testPdf ? "preview" : "issue");
     const { paid, ...draft } = form;
     try {
-      const { data } = await api.post(endpoint, {
+      const payload = {
         ...draft,
         customer_email: draft.customer_email || null,
         service_to: draft.service_to || null,
         due_date: !paid && draft.due_date ? draft.due_date : null,
         paid_on: paid ? draft.paid_on : null,
-        payment_url: !paid && draft.payment_method === "link" ? draft.payment_url : null,
+        payment_url: !testPdf && !paid && draft.payment_method === "link" ? draft.payment_url || null : null,
         discount: draft.discount || "0",
         items: draft.items.map(({ key, ...item }) => item),
-      });
+      };
+      if (testPdf) {
+        const { data } = await api.post(`${endpoint}/preview`, payload, { responseType: "blob" });
+        downloadPdf(data, "Cleanora-Testrechnung.pdf");
+        return;
+      }
+      const { data } = await api.post(endpoint, payload);
       toast.success(`Rechnung ${data.number} ausgestellt.`);
       onIssued(data);
     } catch (error) {
-      toast.error(errorMessage(error));
+      toast.error(await actionError(error));
     } finally {
-      setSaving(false);
+      setSaving("");
     }
   }
   return (
     <form className="space-y-4" onSubmit={issue}>
-      <fieldset disabled={saving} className={sectionClass}>
+      <fieldset disabled={Boolean(saving)} className={sectionClass}>
         <h3 className="text-lg font-semibold">Rechnungsempfänger</h3>
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Vor- und Nachname / Firmenname" value={form.customer_name} onChange={set("customer_name")} required maxLength={120} />
@@ -170,7 +198,7 @@ function InvoiceForm({ settings, onIssued, onSettings }) {
           <Field label="E-Mail für den Versand (optional)" type="email" value={form.customer_email} onChange={set("customer_email")} maxLength={254} />
         </div>
       </fieldset>
-      <fieldset disabled={saving} className={sectionClass}>
+      <fieldset disabled={Boolean(saving)} className={sectionClass}>
         <h3 className="text-lg font-semibold">Reinigungsleistung</h3>
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Leistungsdatum / Zeitraum von" type="date" value={form.service_from} onChange={set("service_from")} required />
@@ -208,7 +236,7 @@ function InvoiceForm({ settings, onIssued, onSettings }) {
           </div>
         </div>
       </fieldset>
-      <fieldset disabled={saving} className={sectionClass}>
+      <fieldset disabled={Boolean(saving)} className={sectionClass}>
         <h3 className="text-lg font-semibold">Zahlung</h3>
         <div className="grid gap-4 sm:grid-cols-2">
           <SelectField label="Zahlungsart" value={form.payment_method} onChange={set("payment_method")}>
@@ -223,7 +251,7 @@ function InvoiceForm({ settings, onIssued, onSettings }) {
           </label>
           {!form.paid && form.payment_method === "link" && (
             <>
-              <Field label="HTTPS-Zahlungslink" type="url" value={form.payment_url} onChange={set("payment_url")} maxLength={512} placeholder="https://…" required wide />
+              <Field label="HTTPS-Zahlungslink" type="url" value={form.payment_url} onChange={set("payment_url")} maxLength={512} placeholder="https://…" wide />
               <p className="text-sm text-white/65 sm:col-span-2">Zahlungslink für den Rechnungsbetrag beim Anbieter erstellen und hier einfügen. Den Zahlungseingang später im Admin-Bereich erfassen.</p>
             </>
           )}
@@ -243,9 +271,16 @@ function InvoiceForm({ settings, onIssued, onSettings }) {
           <button type="button" className="underline" onClick={onSettings}>Rechnungseinstellungen öffnen</button>
         </p>
       )}
-      <button type="submit" className={primary} disabled={saving || needsBank || Boolean(settings.setup_required) || net <= 0}>
-        <FileText size={17} /> {saving ? "Wird ausgestellt…" : "Rechnung verbindlich ausstellen"}
-      </button>
+      <div className="flex flex-wrap gap-3">
+        <button type="submit" name="action" value="issue" className={primary}
+          disabled={Boolean(saving) || needsBank || Boolean(settings.setup_required) || net <= 0}>
+          <FileText size={17} /> {saving === "issue" ? "Wird ausgestellt…" : "Rechnung verbindlich ausstellen"}
+        </button>
+        <button type="submit" name="action" value="preview" className={secondary}
+          disabled={Boolean(saving) || Boolean(settings.setup_required) || net <= 0}>
+          <Download size={17} /> {saving === "preview" ? "Test-PDF wird erstellt…" : "Test-PDF ohne Rechnungsnummer"}
+        </button>
+      </div>
     </form>
   );
 }
@@ -262,6 +297,7 @@ function InvoiceDetail({ invoice, today, onUpdated }) {
   const [method, setMethod] = useState(invoice.payment_method);
   const [date, setDate] = useState(today);
   const [recording, setRecording] = useState(false);
+  const [confirmArchive, setConfirmArchive] = useState(false);
   const [details, setDetails] = useState(invoice.items ? invoice : null);
   const [detailsError, setDetailsError] = useState("");
   const path = `${endpoint}/${invoice.id}`;
@@ -281,21 +317,19 @@ function InvoiceDetail({ invoice, today, onUpdated }) {
     try {
       await run();
     } catch (error) {
-      if (error?.response?.data instanceof Blob) {
-        try {
-          const detail = JSON.parse(await error.response.data.text()).detail;
-          if (typeof detail === "string") {
-            toast.error(detail);
-            return;
-          }
-        } catch {
-          // A proxy can return a non-JSON error for a PDF download.
-        }
-      }
-      toast.error(errorMessage(error));
+      toast.error(await actionError(error));
     } finally {
       setBusy("");
     }
+  }
+
+  function saveArchive(archived) {
+    action("archive", async () => {
+      const { data } = await api.put(`${path}/archive`, { archived });
+      onUpdated(data);
+      setConfirmArchive(false);
+      toast.success(archived ? "Rechnung archiviert." : "Rechnung wiederhergestellt.");
+    });
   }
 
   return (
@@ -305,6 +339,7 @@ function InvoiceDetail({ invoice, today, onUpdated }) {
           <div>
             <h3 className="text-xl font-semibold">{invoice.number}</h3>
             <p className="mt-1 text-sm text-white/70">{invoice.customer_company && `${invoice.customer_company} · `}{invoice.customer_name}</p>
+            {invoice.archived_at && <p className="mt-1 text-sm text-white/70">Archiviert am {new Date(invoice.archived_at).toLocaleDateString("de-DE", { timeZone: "Europe/Berlin" })}</p>}
           </div>
           <div className="text-right">
             <p className="text-xl font-semibold">{amount(invoice.total)}</p>
@@ -319,17 +354,31 @@ function InvoiceDetail({ invoice, today, onUpdated }) {
         <div className="flex flex-wrap gap-3">
           <button type="button" className={primary} disabled={Boolean(busy)} onClick={() => action("pdf", async () => {
             const { data } = await api.get(`${path}/pdf`, { responseType: "blob" });
-            const url = URL.createObjectURL(data);
-            const link = document.createElement("a");
-            link.href = url;
-            link.download = `${invoice.number}.pdf`;
-            link.click();
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            downloadPdf(data, `${invoice.number}.pdf`);
           })}><Download size={16} /> {busy === "pdf" ? "PDF wird geladen…" : "PDF herunterladen"}</button>
           {!invoice.payment && <button type="button" className={secondary} disabled={Boolean(busy)} onClick={() => setRecording(!recording)}>
             <Check size={16} /> Zahlung erfassen
           </button>}
+          {invoice.archived_at ? (
+            <button type="button" className={secondary} disabled={Boolean(busy)} onClick={() => saveArchive(false)}>
+              <ArchiveRestore size={16} /> Wiederherstellen
+            </button>
+          ) : (
+            <button type="button" className={secondary} disabled={Boolean(busy) || confirmArchive}
+              aria-expanded={confirmArchive} onClick={() => setConfirmArchive(true)}>
+              <Archive size={16} /> Rechnung archivieren
+            </button>
+          )}
         </div>
+        {confirmArchive && (
+          <div className="space-y-3 rounded-md border border-white/15 p-4">
+            <p className="text-sm text-white/85">Rechnung aus der aktiven Übersicht entfernen? PDF und Zahlungsstatus bleiben im Archiv verfügbar.</p>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className={primary} disabled={Boolean(busy)} onClick={() => saveArchive(true)}>Archivieren bestätigen</button>
+              <button type="button" className={secondary} disabled={Boolean(busy)} onClick={() => setConfirmArchive(false)}>Abbrechen</button>
+            </div>
+          </div>
+        )}
         {recording && !invoice.payment && (
           <form className="grid items-end gap-3 border-t border-white/15 pt-4 sm:grid-cols-[1fr_1fr_auto]" onSubmit={(event) => {
             event.preventDefault();
@@ -408,27 +457,35 @@ export default function Invoices() {
   const [settings, setSettings] = useState(null);
   const [view, setView] = useState("list");
   const [invoices, setInvoices] = useState([]);
+  const [archived, setArchived] = useState(false);
+  const [year, setYear] = useState(null);
+  const [years, setYears] = useState([]);
   const [next, setNext] = useState(null);
   const [selected, setSelected] = useState(null);
   const [draftVersion, setDraftVersion] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
+  const listRequest = useRef(0);
 
-  async function load(before) {
+  async function load(before, archiveView = archived, invoiceYear = year) {
+    const request = ++listRequest.current;
     setLoading(true);
     setLoadError("");
     try {
       const [billing, page] = await Promise.all([
         before ? null : api.get(`${endpoint}/settings`),
-        api.get(endpoint, { params: before ? { before } : {} }),
+        api.get(endpoint, { params: { before, archived: archiveView, year: invoiceYear } }),
       ]);
+      if (request !== listRequest.current) return;
       if (billing) setSettings(billing.data);
       setInvoices((previous) => before ? [...previous, ...page.data.invoices] : page.data.invoices);
       setNext(page.data.next);
+      setYear(page.data.year);
+      setYears(page.data.years);
     } catch (error) {
-      setLoadError(errorMessage(error));
+      if (request === listRequest.current) setLoadError(errorMessage(error));
     } finally {
-      setLoading(false);
+      if (request === listRequest.current) setLoading(false);
     }
   }
 
@@ -436,7 +493,27 @@ export default function Invoices() {
 
   function updateSelected(fields) {
     setSelected((invoice) => ({ ...invoice, ...fields }));
+    if (fields.id && Boolean(fields.archived_at) !== archived) {
+      setInvoices((previous) => previous.filter((invoice) => invoice.id !== fields.id));
+      load();
+      return;
+    }
     setInvoices((previous) => previous.map((invoice) => invoice.id === selected.id ? { ...invoice, ...fields } : invoice));
+  }
+
+  function switchArchive() {
+    setArchived(!archived);
+    setInvoices([]);
+    setNext(null);
+    load(undefined, !archived);
+  }
+
+  function switchYear(event) {
+    const picked = Number(event.target.value);
+    setYear(picked);
+    setInvoices([]);
+    setNext(null);
+    load(undefined, archived, picked);
   }
 
   function showInvoice(invoice) {
@@ -454,12 +531,17 @@ export default function Invoices() {
     <section className="space-y-6">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="font-display text-2xl font-semibold">
-          {{ list: "Rechnungen", create: "Neue Rechnung", settings: "Rechnungseinstellungen", detail: "Rechnung" }[view]}
+          {{ list: archived ? "Rechnungsarchiv" : "Rechnungen", create: "Neue Rechnung", settings: "Rechnungseinstellungen", detail: "Rechnung" }[view]}
         </h2>
         <div className="flex flex-wrap gap-2">
           {view !== "list" && <button type="button" className={secondary} onClick={() => setView("list")}><ArrowLeft size={16} /> Übersicht</button>}
-          {view === "list" && <button type="button" className={secondary} onClick={() => setView("settings")}><Settings size={16} /> Einstellungen</button>}
-          {view === "list" && <button type="button" className={primary} onClick={() => setView("create")}><Plus size={16} /> Neue Rechnung</button>}
+          {view === "list" && (
+            <button type="button" className={secondary} onClick={switchArchive} disabled={loading}>
+              <Archive size={16} /> {archived ? "Aktive Rechnungen" : "Archiv"}
+            </button>
+          )}
+          {view === "list" && !archived && <button type="button" className={secondary} onClick={() => setView("settings")}><Settings size={16} /> Einstellungen</button>}
+          {view === "list" && !archived && <button type="button" className={primary} onClick={() => setView("create")}><Plus size={16} /> Neue Rechnung</button>}
         </div>
       </header>
       {view === "settings" && <BillingSettings settings={settings} onSaved={setSettings} onBack={() => setView("list")} />}
@@ -467,13 +549,26 @@ export default function Invoices() {
         <InvoiceForm settings={settings} onSettings={() => setView("settings")}
           key={draftVersion} onIssued={(invoice) => {
             setDraftVersion((version) => version + 1);
-            setInvoices((previous) => [invoice, ...previous.filter((row) => row.id !== invoice.id)]);
+            const issuedYear = Number(invoice.issued_on.slice(0, 4));
+            if (issuedYear === year) {
+              setInvoices((previous) => [invoice, ...previous.filter((row) => row.id !== invoice.id)]);
+            } else {
+              setYear(issuedYear);
+              setInvoices([]);
+              setNext(null);
+              load(undefined, false, issuedYear);
+            }
             showInvoice(invoice);
           }} />
       </div>
       {view === "detail" && <InvoiceDetail key={selected.id} invoice={selected} today={settings.today} onUpdated={updateSelected} />}
       {view === "list" && (
         <div className={sectionClass}>
+          <div className="max-w-40">
+            <SelectField label="Rechnungsjahr" value={year ?? ""} onChange={switchYear} disabled={loading}>
+              {years.map((option) => <option key={option} value={option}>{option}</option>)}
+            </SelectField>
+          </div>
           {settings.setup_required && <p className="text-sm text-amber-200">{settings.setup_required}</p>}
           {loadError && <p role="alert" className="text-sm text-amber-200">{loadError}</p>}
           {invoices.length ? <div className="overflow-x-auto">
@@ -491,7 +586,9 @@ export default function Invoices() {
                 </tr>
               ))}</tbody>
             </table>
-          </div> : !loadError && <p className="text-sm text-white/60">Noch keine Rechnungen vorhanden.</p>}
+          </div> : !loadError && <p role="status" className="text-sm text-white/60">
+            {loading ? "Rechnungen werden geladen…" : archived ? "Keine archivierten Rechnungen." : "Noch keine Rechnungen vorhanden."}
+          </p>}
           {(next || loadError) && <button className={secondary} type="button" disabled={loading} onClick={() => load(next || undefined)}>{loading ? "Wird geladen…" : loadError ? "Erneut laden" : "Ältere Rechnungen laden"}</button>}
         </div>
       )}
