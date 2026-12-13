@@ -127,6 +127,22 @@ function BillingSettings({ settings, onSaved, onBack }) {
         </div>
         <p className="text-sm text-white/65">Bei offenen SEPA-Rechnungen enthält das PDF die Bankverbindung und einen Banking-QR-Code.</p>
       </div>
+      <div className={sectionClass}>
+        <h3 className="text-lg font-semibold">Rechnungs-E-Mail</h3>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="Absendername" value={values.email_sender_name} onChange={set("email_sender_name")}
+            maxLength={100} placeholder={site.legal_name} />
+          <Field label="E-Mail-Betreff" value={values.email_subject} onChange={set("email_subject")}
+            maxLength={160} placeholder="Ihre neue Rechnung {rechnungsnummer}" />
+        </div>
+        <p className="text-sm text-white/65">
+          Der Absendername ersetzt den angezeigten Namen. Die Absenderadresse kommt aus den E-Mail-Einstellungen.
+        </p>
+        <p className="text-sm text-white/65">
+          Im Betreff kannst du optional <code>{"{rechnungsnummer}"}</code>, <code>{"{firma}"}</code>,{" "}
+          <code>{"{kunde}"}</code> oder <code>{"{betrag}"}</code> verwenden.
+        </p>
+      </div>
       <div className="flex flex-wrap gap-3">
         <button type="submit" className={primary} disabled={saving}>{saving ? "Wird gespeichert…" : "Einstellungen speichern"}</button>
         <button type="button" className={secondary} onClick={onBack} disabled={saving}>Zur Übersicht</button>
@@ -271,6 +287,7 @@ function InvoiceForm({ settings, onIssued, onSettings }) {
           <button type="button" className="underline" onClick={onSettings}>Rechnungseinstellungen öffnen</button>
         </p>
       )}
+      <p className="text-sm text-white/65">Für einen Probelauf das Test-PDF verwenden. Die fortlaufende Nummer wird erst bei der verbindlichen Ausstellung vergeben.</p>
       <div className="flex flex-wrap gap-3">
         <button type="submit" name="action" value="issue" className={primary}
           disabled={Boolean(saving) || needsBank || Boolean(settings.setup_required) || net <= 0}>

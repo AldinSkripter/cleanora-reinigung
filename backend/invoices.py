@@ -19,7 +19,7 @@ from pymongo.errors import DuplicateKeyError
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
-from invoice_email import build_invoice_email
+from invoice_email import DEFAULT_INVOICE_SUBJECT, build_invoice_email
 from invoice_pdf import build_invoice_pdf
 
 logger = logging.getLogger(__name__)
@@ -42,6 +42,8 @@ class BillingSettings(InvoiceModel):
     iban: str = Field(default="", max_length=42, pattern=r"^[A-Za-z0-9 ]*$")
     bic: str = Field(default="", max_length=11, pattern=r"^([A-Za-z]{6}[A-Za-z0-9]{2}([A-Za-z0-9]{3})?)?$")
     due_days: int = Field(default=14, ge=0, le=365)
+    email_sender_name: str = Field(default="", max_length=100, pattern=r"^[^\x00-\x1f\x7f]*$")
+    email_subject: str = Field(default=DEFAULT_INVOICE_SUBJECT, max_length=160, pattern=r"^[^\x00-\x1f\x7f]*$")
 
     @model_validator(mode="after")
     def normalize_bank(self):
@@ -424,10 +426,12 @@ def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_sm
         if not all(cfg[key] for key in ("smtp_host", "smtp_user", "smtp_password")):
             raise HTTPException(503, "Bitte zuerst den SMTP-Versand unter E-Mail-Einstellungen einrichten.")
 
+        billing = await billing_settings()
         number = invoice["number"]
         pdf = await run_in_threadpool(build_invoice_pdf, invoice)
         msg = await run_in_threadpool(
             build_invoice_email, invoice, recipient, cfg["smtp_from"] or cfg["smtp_user"], pdf,
+            sender_name=billing.email_sender_name, subject_template=billing.email_subject,
         )
         try:
             await send_smtp_message(msg, cfg)

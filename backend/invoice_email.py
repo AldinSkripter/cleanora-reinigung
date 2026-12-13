@@ -1,5 +1,7 @@
 """Branded HTML and plain-text invoice delivery."""
 
+import re
+from email.headerregistry import Address
 from email.message import EmailMessage
 from email.utils import make_msgid
 from html import escape
@@ -7,7 +9,12 @@ from html import escape
 from invoice_pdf import LOGO, PAYMENT_LABELS, euros, german_date
 
 
-def build_invoice_email(invoice, recipient, sender, pdf):
+DEFAULT_INVOICE_SUBJECT = "Ihre neue Rechnung {rechnungsnummer}"
+SUBJECT_PLACEHOLDERS = re.compile(r"\{(rechnungsnummer|firma|kunde|betrag)\}")
+HEADER_CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def build_invoice_email(invoice, recipient, sender, pdf, *, sender_name="", subject_template=""):
     issuer = invoice["issuer"]
     company = issuer["legal_name"]
     number = invoice["number"]
@@ -42,10 +49,18 @@ def build_invoice_email(invoice, recipient, sender, pdf):
 
     msg = EmailMessage()
     msg["From"] = sender
+    sender_address = msg["From"].addresses
+    if len(sender_address) == 1 and sender_address[0].domain:
+        display_name = HEADER_CONTROL.sub(" ", sender_name or company).strip()
+        address = sender_address[0]
+        msg.replace_header("From", Address(display_name, username=address.username, domain=address.domain))
     msg["To"] = recipient
     if contact:
         msg["Reply-To"] = contact
-    msg["Subject"] = f"Ihre Rechnung {number} · {company}"
+    values = {"rechnungsnummer": number, "firma": company,
+              "kunde": invoice["customer_company"] or invoice["customer_name"], "betrag": total}
+    subject = SUBJECT_PLACEHOLDERS.sub(lambda token: values[token[1]], subject_template or DEFAULT_INVOICE_SUBJECT)
+    msg["Subject"] = HEADER_CONTROL.sub(" ", subject)
 
     detail_text = "\n".join(f"{label}: {value}" for label, value in details)
     signature = "\n".join(filter(None, (company, office, contact)))
