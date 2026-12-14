@@ -148,10 +148,20 @@ def build_invoice_pdf(invoice, *, preview=False):
     headings = ["Pos.", "Leistung", "Menge", "Einzelpreis", "Betrag"]
     rows = [[_p(label, size=9, color=colors.white, bold=True, right=i > 1) for i, label in enumerate(headings)]]
     for index, item in enumerate(invoice["items"], start=1):
-        quantity = item["quantity"].replace(".", ",")
+        description = [_p(item["description"], size=9)]
+        unit_price = [_p(euros(item["unit_price"]), size=9, right=True)]
+        if item.get("duration_minutes") is not None:
+            hours, minutes = divmod(item["duration_minutes"], 60)
+            quantity = f"{hours}:{minutes:02d} Std."
+            unit_price.append(_p("je Std.", size=8, color=MUTED, right=True))
+            if item.get("start_time"):
+                overnight = " (Folgetag)" if item["end_time"] < item["start_time"] else ""
+                description.append(_p(f"{item['start_time']}–{item['end_time']} Uhr{overnight}", size=8, color=MUTED))
+        else:
+            quantity = f"{item['quantity'].replace('.', ',')} {item['unit']}"
         rows.append([
-            _p(index, size=9), _p(item["description"], size=9), _p(f"{quantity} {item['unit']}", size=9, right=True),
-            _p(euros(item["unit_price"]), size=9, right=True), _p(euros(item["total"]), size=9, right=True),
+            _p(index, size=9), description, _p(quantity, size=9, right=True),
+            unit_price, _p(euros(item["total"]), size=9, right=True),
         ])
     story.append(_table(rows, [42, WIDTH - 287, 75, 85, 85], cls=LongTable, repeat=1, extra=[
         ("BACKGROUND", (0, 0), (-1, 0), NAVY),

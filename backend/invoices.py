@@ -65,11 +65,41 @@ class BillingSettings(InvoiceModel):
         return self
 
 
+ClockTime = Annotated[str, StringConstraints(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")]
+
+
+def clock_minutes(value):
+    hours, minutes = map(int, value.split(":"))
+    return hours * 60 + minutes
+
+
 class InvoiceItem(InvoiceModel):
     description: Annotated[str, StringConstraints(min_length=1, max_length=300)]
-    quantity: Annotated[Decimal, Field(gt=0, le=10000, decimal_places=2, allow_inf_nan=False)]
+    quantity: Annotated[Decimal, Field(gt=0, le=10000, decimal_places=2, allow_inf_nan=False)] | None = None
     unit: Literal["Std.", "Pauschale", "Stk.", "m²", "Einsatz"]
     unit_price: Money
+    duration_minutes: int | None = Field(default=None, strict=True, ge=1, le=600000)
+    start_time: ClockTime | None = None
+    end_time: ClockTime | None = None
+
+    @model_validator(mode="after")
+    def check_time_entry(self):
+        has_range = self.start_time is not None or self.end_time is not None
+        has_duration = self.duration_minutes is not None
+        if has_range or has_duration:
+            if self.unit != "Std." or self.quantity is not None or (has_range and has_duration):
+                raise ValueError("Für Stundenpositionen entweder Arbeitszeit von/bis oder eine Dauer angeben.")
+            if has_range and (not self.start_time or not self.end_time or self.start_time == self.end_time):
+                raise ValueError("Bitte unterschiedliche Uhrzeiten für Beginn und Ende eingeben.")
+        elif self.quantity is None:
+            raise ValueError("Bitte Arbeitszeit oder Menge eingeben.")
+        return self
+
+    @property
+    def work_minutes(self):
+        if self.start_time and self.end_time:
+            return (clock_minutes(self.end_time) - clock_minutes(self.start_time)) % (24 * 60)
+        return self.duration_minutes
 
 
 class InvoiceInput(InvoiceModel):
@@ -146,16 +176,20 @@ def as_cents(amount):
 
 
 def invoice_amounts(form, tax_mode):
-    items = [
-        {
-            "description": item.description,
-            "quantity": format(item.quantity.normalize(), "f"),
-            "unit": item.unit,
-            "unit_price": as_cents(item.unit_price),
-            "total": as_cents(item.quantity * item.unit_price),
-        }
-        for item in form.items
-    ]
+    items = []
+    for item in form.items:
+        price = as_cents(item.unit_price)
+        line = {"description": item.description, "unit": item.unit, "unit_price": price}
+        minutes = item.work_minutes
+        if minutes is not None:
+            # One rounding step after multiplying the hourly price by the exact minutes.
+            line.update(duration_minutes=minutes, total=(minutes * price + 30) // 60)
+            if item.start_time:
+                line.update(start_time=item.start_time, end_time=item.end_time)
+        else:
+            line.update(quantity=format(item.quantity.normalize(), "f"),
+                        total=as_cents(item.quantity * item.unit_price))
+        items.append(line)
     subtotal = sum(item["total"] for item in items)
     discount = as_cents(form.discount)
     if not discount < subtotal <= 999999999:
@@ -331,7 +365,11 @@ def invoice_router(db, get_admin, get_site_settings, get_email_settings, send_sm
     @router.post("", status_code=201)
     async def issue(data: dict = Body(...), admin=Depends(get_admin)):
         form = validated(InvoiceInput, data)
-        payload = form.model_dump_json(exclude={"request_id"})
+        # Keep the fingerprint compatible with requests saved before time entry existed.
+        excluded = {"request_id": True}
+        if all(item.work_minutes is None for item in form.items):
+            excluded["items"] = {"__all__": {"duration_minutes", "start_time", "end_time"}}
+        payload = form.model_dump_json(exclude=excluded)
         fingerprint = hashlib.sha256(payload.encode()).hexdigest()
         invoice_id = str(form.request_id)
 

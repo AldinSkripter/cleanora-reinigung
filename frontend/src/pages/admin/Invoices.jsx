@@ -13,9 +13,54 @@ const units = ["Std.", "Pauschale", "Stk.", "m²", "Einsatz"];
 const currency = new Intl.NumberFormat("de-DE", { style: "currency", currency: "EUR" });
 const amount = (cents) => currency.format(cents / 100);
 const dateLabel = (iso) => iso?.split("-").reverse().join(".");
-const newItem = () => ({ key: crypto.randomUUID(), description: "", quantity: "1", unit: "Std.", unit_price: "" });
+const newItem = () => ({
+  key: crypto.randomUUID(), description: "", quantity: "1", unit: "Std.", unit_price: "",
+  timeMode: "duration", duration: "", startTime: "", endTime: "",
+});
 const numericHundredths = (number) => Math.round(Number(number || 0) * 100);
-const itemTotal = (item) => Math.round(numericHundredths(item.quantity) * numericHundredths(item.unit_price) / 100);
+const durationPattern = "[0-9]{1,5}(:[0-5][0-9])?";
+const timeDuration = new RegExp(`^${durationPattern}$`);
+
+function toMinutes(value) {
+  const [hours, minutes = 0] = value.split(":").map(Number);
+  return hours * 60 + minutes;
+}
+
+function workingMinutes(item) {
+  if (item.timeMode === "range") {
+    if (!item.startTime || !item.endTime) return 0;
+    return (toMinutes(item.endTime) - toMinutes(item.startTime) + 1440) % 1440;
+  }
+  return timeDuration.test(item.duration) ? toMinutes(item.duration) : 0;
+}
+
+function durationLabel(minutes) {
+  return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")} Std.`;
+}
+
+function itemTotal(item) {
+  const price = numericHundredths(item.unit_price);
+  return item.unit === "Std."
+    ? Math.floor((workingMinutes(item) * price + 30) / 60)
+    : Math.round(numericHundredths(item.quantity) * price / 100);
+}
+
+function workingTimeSummary(item) {
+  const minutes = workingMinutes(item);
+  if (minutes > 0) return `${durationLabel(minutes)} · ${amount(itemTotal(item))}`;
+  if (item.timeMode === "range" && item.startTime && item.startTime === item.endTime) {
+    return "Beginn und Ende müssen unterschiedlich sein.";
+  }
+  return "Arbeitszeit eingeben";
+}
+
+function invoiceItemPayload(item) {
+  const details = { description: item.description, unit: item.unit, unit_price: item.unit_price };
+  if (item.unit !== "Std.") return { ...details, quantity: item.quantity };
+  return item.timeMode === "range"
+    ? { ...details, start_time: item.startTime, end_time: item.endTime }
+    : { ...details, duration_minutes: workingMinutes(item) };
+}
 
 function addDays(date, days) {
   const utc = new Date(`${date}T00:00:00Z`);
@@ -247,6 +292,8 @@ function InvoiceForm({ settings, onIssued, onSettings }) {
       items: current.items.map((item) => item.key === key ? { ...item, [field]: value } : item),
     }));
   };
+  const invalidTime = form.items.some((item) => item.unit === "Std."
+    && (workingMinutes(item) < 1 || workingMinutes(item) > 600000));
   const subtotal = form.items.reduce((sum, item) => sum + itemTotal(item), 0);
   const net = subtotal - numericHundredths(form.discount);
   const taxable = settings.billing.tax_mode === "standard";
@@ -267,7 +314,7 @@ function InvoiceForm({ settings, onIssued, onSettings }) {
         paid_on: paid ? draft.paid_on : null,
         payment_url: !testPdf && !paid && draft.payment_method === "link" ? draft.payment_url || null : null,
         discount: draft.discount || "0",
-        items: draft.items.map(({ key, ...item }) => item),
+        items: draft.items.map(invoiceItemPayload),
       };
       if (testPdf) {
         const { data } = await api.post(`${endpoint}/preview`, payload, { responseType: "blob" });
@@ -310,15 +357,42 @@ function InvoiceForm({ settings, onIssued, onSettings }) {
                 <span>Leistung {index + 1}</span>
                 <textarea className={inputClass} rows={1} value={item.description} onChange={setItem(item.key, "description")} required maxLength={300} placeholder="z. B. Unterhaltsreinigung" />
               </label>
-              <Field label="Menge" type="number" min="0.01" max="10000" step="0.01" value={item.quantity} onChange={setItem(item.key, "quantity")} required />
+              {item.unit === "Std." ? (
+                <SelectField label="Zeitangabe" value={item.timeMode} onChange={setItem(item.key, "timeMode")}>
+                  <option value="duration">Arbeitsdauer</option>
+                  <option value="range">Von–bis</option>
+                </SelectField>
+              ) : (
+                <Field label="Menge" type="number" min="0.01" max="10000" step="0.01" value={item.quantity} onChange={setItem(item.key, "quantity")} required />
+              )}
               <SelectField label="Einheit" value={item.unit} onChange={setItem(item.key, "unit")}>
                 {units.map((unit) => <option key={unit}>{unit}</option>)}
               </SelectField>
-              <Field label={taxable ? "Netto je Einheit (€)" : "Preis je Einheit (€)"} type="number" min="0" max="9999999" step="0.01" value={item.unit_price} onChange={setItem(item.key, "unit_price")} required />
+              <Field label={item.unit === "Std." ? (taxable ? "Stundensatz netto (€)" : "Stundensatz (€)") : (taxable ? "Netto je Einheit (€)" : "Preis je Einheit (€)")}
+                type="number" min="0" max="9999999" step="0.01" value={item.unit_price} onChange={setItem(item.key, "unit_price")} required />
               <button type="button" className={`${secondary} px-2`} aria-label={`Position ${index + 1} entfernen`} disabled={form.items.length === 1}
                 onClick={() => setForm((current) => ({ ...current, items: current.items.filter((row) => row.key !== item.key) }))}>
                 <Trash2 size={16} />
               </button>
+              {item.unit === "Std." && (
+                <div className="col-span-full grid items-end gap-3 rounded-md bg-white/5 p-3 sm:grid-cols-3">
+                  {item.timeMode === "range" ? (
+                    <>
+                      <Field label="Von" type="time" value={item.startTime} onChange={setItem(item.key, "startTime")} required />
+                      <Field label="Bis" type="time" value={item.endTime} onChange={setItem(item.key, "endTime")} required />
+                    </>
+                  ) : (
+                    <Field label="Dauer (Std:Min)" type="text" pattern={durationPattern} placeholder="z. B. 4 oder 4:36"
+                      value={item.duration} onChange={setItem(item.key, "duration")} maxLength={8} required />
+                  )}
+                  <p className="self-center text-sm text-white/75" aria-live="polite">
+                    {workingTimeSummary(item)}
+                    {item.timeMode === "range" && item.endTime && item.endTime < item.startTime && (
+                      <span className="block text-white/60">Ende am Folgetag</span>
+                    )}
+                  </p>
+                </div>
+              )}
             </div>
           ))}
         </div>
@@ -372,11 +446,11 @@ function InvoiceForm({ settings, onIssued, onSettings }) {
       <p className="text-sm text-white/65">Für einen Probelauf das Test-PDF verwenden. Die fortlaufende Nummer wird erst bei der verbindlichen Ausstellung vergeben.</p>
       <div className="flex flex-wrap gap-3">
         <button type="submit" name="action" value="issue" className={primary}
-          disabled={Boolean(saving) || needsBank || Boolean(settings.setup_required) || net <= 0}>
+          disabled={Boolean(saving) || needsBank || Boolean(settings.setup_required) || invalidTime || net <= 0}>
           <FileText size={17} /> {saving === "issue" ? "Wird ausgestellt…" : "Rechnung verbindlich ausstellen"}
         </button>
         <button type="submit" name="action" value="preview" className={secondary}
-          disabled={Boolean(saving) || Boolean(settings.setup_required) || net <= 0}>
+          disabled={Boolean(saving) || Boolean(settings.setup_required) || invalidTime || net <= 0}>
           <Download size={17} /> {saving === "preview" ? "Test-PDF wird erstellt…" : "Test-PDF ohne Rechnungsnummer"}
         </button>
       </div>
@@ -559,8 +633,14 @@ function InvoiceDetail({ invoice, today, onUpdated, onDeleted }) {
               <tbody className="divide-y divide-white/10">
                 {details.items.map((item, index) => (
                   <tr key={index}>
-                    <td className="whitespace-pre-line break-words py-2 pr-3">{item.description}</td>
-                    <td className="whitespace-nowrap py-2 pr-3">{item.quantity.replace(".", ",")} {item.unit}</td>
+                    <td className="whitespace-pre-line break-words py-2 pr-3">
+                      {item.description}
+                      {item.start_time && <span className="block text-white/60">{item.start_time}–{item.end_time} Uhr
+                        {item.end_time < item.start_time && " (Folgetag)"}</span>}
+                    </td>
+                    <td className="whitespace-nowrap py-2 pr-3">
+                      {item.duration_minutes ? durationLabel(item.duration_minutes) : `${item.quantity.replace(".", ",")} ${item.unit}`}
+                    </td>
                     <td className="whitespace-nowrap py-2 text-right">{amount(item.total)}</td>
                   </tr>
                 ))}
